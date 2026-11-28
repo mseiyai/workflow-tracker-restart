@@ -17,6 +17,12 @@ def summarize_statuses(tasks):
 
     return counts
 
+def filter_tasks_by_status(tasks, requested_status):
+    """Return tasks with the requested supported status, preserving order."""
+    if requested_status not in STATUSES:
+        raise ValueError(f"Unsupported task status: {requested_status}")
+
+    return [task for task in tasks if task["status"] == requested_status]
 
 def main():
     sample_file = Path(__file__).with_name("tasks.json")
