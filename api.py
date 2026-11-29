@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import os
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
@@ -6,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy.orm import Session, sessionmaker
 
 import task_repository
+from compose_target import create_compose_engine
 from database import get_session
 from lesson8_target import APP_TARGET, create_verified_engine
 
@@ -15,13 +17,19 @@ TaskStatus = Literal["pending", "in_progress", "done"]
 RequestSession = Annotated[Session, Depends(get_session)]
 
 
+def create_runtime_engine():
+    mode = os.environ.get("WORKFLOW_TRACKER_MODE", "local")
+    if mode == "local":
+        return create_verified_engine(APP_TARGET)
+    if mode == "compose":
+        return create_compose_engine()
+    raise RuntimeError("WORKFLOW_TRACKER_MODE must be local or compose")
+
+
 def create_app(engine_factory=None):
     @asynccontextmanager
     async def lifespan(application):
-        engine = (
-            create_verified_engine(APP_TARGET) if engine_factory is None
-            else engine_factory()
-        )
+        engine = (create_runtime_engine if engine_factory is None else engine_factory)()
         try:
             application.state.session_factory = sessionmaker(
                 bind=engine, expire_on_commit=False

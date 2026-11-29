@@ -45,3 +45,48 @@ test variable is absent. To require the integration tests, run
 Start the API with `.venv/bin/python -m uvicorn api:app --port 8001` and run
 `npm --prefix frontend run dev` in a separate terminal. The Vite development
 server proxies API requests to port 8001.
+
+## Lesson 9 with Docker Compose
+
+Install Docker Engine and Docker Compose, then run these commands from the
+repository root. Compose runs its own PostgreSQL 16 database and stores its
+data in a named Docker volume. Use synthetic data only.
+
+Create a local `.env` file in your editor. Set `POSTGRES_USER` to a new
+database username and `POSTGRES_PASSWORD` to a strong, unique password, one
+`NAME=value` entry per line. Single-quote the password value if it contains
+`$` so Compose treats it literally. Git and the Docker build ignore `.env`.
+Keep the file private and use `docker compose config --quiet` to validate the
+configuration without printing resolved credentials.
+
+```sh
+docker compose config --quiet
+docker compose build api
+docker compose up -d --no-build
+docker compose ps -a
+```
+
+`Dockerfile` builds the existing backend with `python:3.10-slim` and runs
+it as a non-root user. Both backend services use the same image.
+`compose.yaml` starts `db` from `postgres:16`, waits for its TCP readiness
+check, then runs `migrate`. The migration job uses `alembic-compose.ini`
+and applies the existing revisions after verifying the database connection.
+The API starts only after the job exits successfully. In `docker compose
+ps -a`, look for a healthy `db`, an exited `migrate` with code 0, and a
+running `api`. If migration fails, check `docker compose logs migrate`
+locally and resolve the cause before starting the API.
+
+Open <http://127.0.0.1:8001/docs> and try `GET /tasks` and `GET /summary`.
+The tasks endpoint returns an empty list on a fresh volume. If 8001 is
+already in use, set `WORKFLOW_TRACKER_API_PORT=18001` in `.env` and use
+<http://127.0.0.1:18001/docs>. Only the API is published to the host.
+
+```sh
+docker compose stop
+```
+
+Use `docker compose up -d --no-build` to start again. To remove the
+containers and network while keeping the data, use `docker compose down`
+without `--volumes`. Avoid volume removal or pruning. PostgreSQL applies
+the initial username and password when it initializes an empty volume.
+Editing `.env` later does not change credentials stored in the database.
