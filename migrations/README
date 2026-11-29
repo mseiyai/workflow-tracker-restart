@@ -1,0 +1,24 @@
+Lesson 7 uses LESSON7_DATABASE_URL. Supply a postgresql+psycopg URL with
+database workflow_tracker_restart_lesson7, a host query option set to
+/var/run/postgresql, and port 5433 (in either the authority or query).
+Leave the authority host and credentials empty and omit all other URL options.
+Unset PGHOSTADDR, PGSERVICE, and PGOPTIONS before running Alembic.
+
+Online mode verifies the database name, server port, PostgreSQL major version
+16, and Unix-socket transport before running migrations. Offline SQL generation
+validates the same URL but cannot verify a live server or where the SQL is run.
+
+Revision 0001 uses PostgreSQL's default btrim(title), which trims spaces.
+Revision 0002 replaces that check to reject the empty string and titles composed
+solely of ASCII space, tab, carriage return, or line feed, in any combination.
+Other characters are outside this whitespace rule. Downgrading 0002 restores
+the 0001 check.
+
+PostgreSQL validates existing rows when 0002 adds the stricter check. Before
+upgrading, the following read-only query should return zero:
+
+    SELECT count(*) FROM tasks
+    WHERE length(btrim(title, ' ' || chr(9) || chr(13) || chr(10))) = 0;
+
+If any rows fail the check, the transactional upgrade fails. Revision 0002 does
+not rewrite or delete rows.
