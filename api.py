@@ -1,35 +1,46 @@
-import json
-from pathlib import Path
-from threading import Lock
-from typing import Literal, Optional
+from contextlib import asynccontextmanager
+from typing import Annotated, Literal
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
 from pydantic import BaseModel, ConfigDict, field_validator
+from sqlalchemy.orm import Session, sessionmaker
 
-from task_summary import filter_tasks_by_status, summarize_statuses
+import task_repository
+from database import get_session
+from lesson8_target import APP_TARGET, create_verified_engine
 
 
-app = FastAPI(title="Workflow Tracker API")
-
-SAMPLE_FILE = Path(__file__).with_name("tasks.json")
+router = APIRouter()
 TaskStatus = Literal["pending", "in_progress", "done"]
+RequestSession = Annotated[Session, Depends(get_session)]
 
 
-def read_sample_tasks():
-    """Read the initial synthetic tasks from the local sample file."""
-    with SAMPLE_FILE.open(encoding="utf-8") as file:
-        return json.load(file)
+def create_app(engine_factory=None):
+    @asynccontextmanager
+    async def lifespan(application):
+        engine = (
+            create_verified_engine(APP_TARGET) if engine_factory is None
+            else engine_factory()
+        )
+        try:
+            application.state.session_factory = sessionmaker(
+                bind=engine, expire_on_commit=False
+            )
+            yield
+        finally:
+            engine.dispose()
+
+    application = FastAPI(title="Workflow Tracker API", lifespan=lifespan)
+    application.include_router(router)
+    return application
 
 
-# Temporary storage: initialized once per API process.
-_tasks = read_sample_tasks()
-_task_store_lock = Lock()
+class TaskResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
 
-
-def snapshot_tasks():
-    """Copy the current tasks while the store is locked."""
-    with _task_store_lock:
-        return [task.copy() for task in _tasks]
+    id: int
+    title: str
+    status: TaskStatus
 
 
 class TaskCreate(BaseModel):
@@ -43,6 +54,8 @@ class TaskCreate(BaseModel):
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("Title must not be blank")
+        if "\x00" in cleaned:
+            raise ValueError("Title must not contain a null character")
         return cleaned
 
 
@@ -52,50 +65,35 @@ class TaskStatusUpdate(BaseModel):
     status: TaskStatus
 
 
-@app.get("/tasks")
-def get_tasks(status: Optional[TaskStatus] = None):
-    tasks = snapshot_tasks()
-
-    if status is not None:
-        return filter_tasks_by_status(tasks, status)
-
-    return tasks
+@router.get("/tasks", response_model=list[TaskResponse])
+def get_tasks(session: RequestSession, status: TaskStatus | None = None):
+    return task_repository.list_tasks(session, status)
 
 
-@app.get("/summary")
-def get_summary():
-    return summarize_statuses(snapshot_tasks())
+@router.get("/summary")
+def get_summary(session: RequestSession):
+    return task_repository.status_counts(session)
 
 
-@app.get("/tasks/{task_id}")
-def get_task(task_id: int):
-    with _task_store_lock:
-        for task in _tasks:
-            if task["id"] == task_id:
-                return task.copy()
-
-    raise HTTPException(status_code=404, detail="Task not found")
+@router.get("/tasks/{task_id}", response_model=TaskResponse)
+def get_task(task_id: int, session: RequestSession):
+    task = task_repository.get_task(session, task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return task
 
 
-@app.post("/tasks", status_code=status.HTTP_201_CREATED)
-def create_task(task_input: TaskCreate):
-    with _task_store_lock:
-        next_id = max((task["id"] for task in _tasks), default=0) + 1
-        task = {
-            "id": next_id,
-            "title": task_input.title,
-            "status": "pending",
-        }
-        _tasks.append(task)
-        return task.copy()
+@router.post("/tasks", response_model=TaskResponse, status_code=status.HTTP_201_CREATED)
+def create_task(task_input: TaskCreate, session: RequestSession):
+    return task_repository.create_task(session, task_input.title)
 
 
-@app.patch("/tasks/{task_id}")
-def update_task_status(task_id: int, task_input: TaskStatusUpdate):
-    with _task_store_lock:
-        for task in _tasks:
-            if task["id"] == task_id:
-                task["status"] = task_input.status
-                return task.copy()
+@router.patch("/tasks/{task_id}", response_model=TaskResponse)
+def update_task_status(task_id: int, task_input: TaskStatusUpdate, session: RequestSession):
+    task = task_repository.update_status(session, task_id, task_input.status)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return task
 
-    raise HTTPException(status_code=404, detail="Task not found")
+
+app = create_app()

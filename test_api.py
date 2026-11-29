@@ -1,255 +1,238 @@
+"""HTTP integration tests against the separately migrated Lesson 8 test database."""
+
+import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from copy import deepcopy
-from threading import Event
+from threading import Barrier, Event
 from unittest.mock import patch
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from sqlalchemy import delete, event, select
+from sqlalchemy.orm import Session, sessionmaker
 
-import api
-from api import app
-
-
-SAMPLE_TASKS = [
-    {"id": 1, "title": "Prepare quotation", "status": "pending"},
-    {"id": 2, "title": "Pack notebooks", "status": "in_progress"},
-    {"id": 3, "title": "Send catalogue", "status": "done"},
-]
+import task_repository
+from api import create_app
+from lesson8_target import TEST_TARGET, create_verified_engine
+from models import Task
 
 
 class TaskApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if TEST_TARGET.variable not in os.environ:
+            raise unittest.SkipTest(f"Set {TEST_TARGET.variable} to run PostgreSQL tests")
+        cls.engine = create_verified_engine(TEST_TARGET)
+        cls.addClassCleanup(cls.engine.dispose)
+        with cls.engine.connect() as connection:
+            if connection.scalar(select(Task.id).limit(1)) is not None:
+                raise RuntimeError("Integration tests require an empty tasks table")
+
     def setUp(self):
-        self.client = TestClient(app)
-        self.tasks = deepcopy(SAMPLE_TASKS)
-        self.tasks_patch = patch("api._tasks", self.tasks)
-        self.tasks_patch.start()
-        self.addCleanup(self.tasks_patch.stop)
-        self.addCleanup(self.client.close)
+        self.prefix = f"Lesson 8 test {uuid4().hex} "
+        self.titles = []
+        self.addCleanup(self.clean_records)
+        self.app = self.new_app()
+        self.client = self.enter_client(self.app)
 
-    def test_get_all_tasks(self):
-        response = self.client.get("/tasks")
+    def new_app(self):
+        # Each app gets an independent engine with the same test-only checks.
+        return create_app(lambda: create_verified_engine(TEST_TARGET))
 
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), SAMPLE_TASKS)
+    def enter_client(self, app, **kwargs):
+        client = TestClient(app, **kwargs).__enter__()
+        self.addCleanup(client.__exit__, None, None, None)
+        return client
 
-    def test_filter_tasks_by_status(self):
-        response = self.client.get("/tasks", params={"status": "pending"})
+    def title(self, label):
+        title = self.prefix + label
+        self.titles.append(title)
+        return title
 
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), [SAMPLE_TASKS[0]])
+    def clean_records(self):
+        if not self.titles:
+            return
+        # The engine verifies the live target before starting this transaction.
+        with self.engine.begin() as connection:
+            connection.execute(delete(Task).where(Task.title.in_(self.titles)))
 
-    def test_filtered_read_keeps_snapshot_during_status_update(self):
-        selected = Event()
-        resume_read = Event()
-        filter_tasks = api.filter_tasks_by_status
+    def seed(self):
+        tasks = [
+            Task(title=self.title("Prepare quotation"), status="pending"),
+            Task(title=self.title("Pack notebooks"), status="in_progress"),
+            Task(title=self.title("Send catalogue"), status="done"),
+        ]
+        with Session(self.engine, expire_on_commit=False) as session, session.begin():
+            session.add_all(tasks)
+        return [{"id": task.id, "title": task.title, "status": task.status} for task in tasks]
 
-        def pause_after_selection(tasks, status):
-            result = filter_tasks(tasks, status)
-            selected.set()
-            if not resume_read.wait(timeout=5):
-                raise AssertionError("PATCH did not complete while the GET was paused")
-            return result
-
-        def read_pending():
-            with TestClient(app) as client:
-                return client.get("/tasks", params={"status": "pending"})
-
-        with (
-            patch("api.filter_tasks_by_status", side_effect=pause_after_selection),
-            ThreadPoolExecutor(max_workers=1) as executor,
-        ):
-            pending = executor.submit(read_pending)
-            try:
-                self.assertTrue(selected.wait(timeout=5), "GET did not select tasks")
-                updated = self.client.patch("/tasks/1", json={"status": "done"})
-                self.assertEqual(updated.status_code, 200)
-                self.assertEqual(updated.json()["status"], "done")
-            finally:
-                resume_read.set()
-            response = pending.result(timeout=5)
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), [SAMPLE_TASKS[0]])
+    def test_reads_filter_and_summary(self):
+        tasks = self.seed()
+        self.assertEqual(self.client.get("/tasks").json(), tasks)
+        self.assertEqual(self.client.get("/tasks?status=pending").json(), tasks[:1])
+        self.assertEqual(self.client.get(f"/tasks/{tasks[1]['id']}").json(), tasks[1])
         self.assertEqual(
-            self.client.get("/tasks", params={"status": "pending"}).json(), []
-        )
-
-    def test_invalid_status_returns_422(self):
-        response = self.client.get("/tasks", params={"status": "cancelled"})
-
-        self.assertEqual(response.status_code, 422)
-
-    def test_get_existing_task(self):
-        response = self.client.get("/tasks/2")
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), SAMPLE_TASKS[1])
-
-    def test_missing_task_returns_404(self):
-        response = self.client.get("/tasks/999")
-
-        self.assertEqual(response.status_code, 404)
-        self.assertEqual(response.json(), {"detail": "Task not found"})
-
-    def test_non_integer_task_id_returns_422(self):
-        response = self.client.get("/tasks/not-a-number")
-
-        self.assertEqual(response.status_code, 422)
-
-    def test_summary(self):
-        response = self.client.get("/summary")
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.json(),
+            self.client.get("/summary").json(),
             {"pending": 1, "in_progress": 1, "done": 1},
         )
 
-    def test_create_task_trims_title_and_defaults_to_pending(self):
-        response = self.client.post(
-            "/tasks",
-            json={"title": "  Prepare school quotation  "},
-        )
-
-        self.assertEqual(response.status_code, 201)
-        self.assertEqual(
-            response.json(),
-            {
-                "id": 4,
-                "title": "Prepare school quotation",
-                "status": "pending",
-            },
-        )
-
-        tasks_response = self.client.get("/tasks")
-        self.assertIn(response.json(), tasks_response.json())
-
-        pending = self.client.get("/tasks", params={"status": "pending"})
-        self.assertEqual(pending.json(), [SAMPLE_TASKS[0], response.json()])
+    def test_empty_reads_and_totals(self):
+        self.assertEqual(self.client.get("/tasks").json(), [])
         self.assertEqual(
             self.client.get("/summary").json(),
-            {"pending": 2, "in_progress": 1, "done": 1},
+            {"pending": 0, "in_progress": 0, "done": 0},
         )
 
-    def test_concurrent_creates_have_independently_addressable_ids(self):
-        first_allocated = Event()
-        second_ready = Event()
-        store_lock = api._task_store_lock
-        first_title = "Pack sample pencils"
-        second_title = "Count sample folders"
+    def test_create_and_update(self):
+        tasks = self.seed()
+        title = self.title("Prepare school quotation")
+        response = self.client.post("/tasks", json={"title": f"  {title}  "})
+        self.assertEqual(response.status_code, 201)
+        created = response.json()
+        self.assertEqual(created, {"id": created["id"], "title": title, "status": "pending"})
+        self.assertEqual(self.client.get("/tasks?status=pending").json(), [tasks[0], created])
 
-        def observe_lock_entry():
-            if store_lock.locked():
-                second_ready.set()
-            store_lock.acquire()
+        path = f"/tasks/{created['id']}"
+        updated = {**created, "status": "in_progress"}
+        response = self.client.patch(path, json={"status": "in_progress"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), updated)
+        self.assertEqual(self.client.get(path).json(), updated)
+        self.assertEqual(self.client.get("/tasks?status=pending").json(), tasks[:1])
+        self.assertEqual(self.client.get("/tasks?status=in_progress").json(), [tasks[1], updated])
+        self.assertEqual(
+            self.client.get("/summary").json(),
+            {"pending": 1, "in_progress": 2, "done": 1},
+        )
 
-        class CoordinatedTasks(list):
-            def append(self, task):
-                # Hold the first insert until the second request reaches either
-                # the held lock or, without the lock, its own insert.
-                if task["title"] == first_title:
-                    first_allocated.set()
-                    if not second_ready.wait(timeout=5):
-                        raise AssertionError("Second create did not reach the store")
-                else:
-                    second_ready.set()
-                super().append(task)
+    def test_validation_leaves_database_unchanged(self):
+        tasks = self.seed()
+        title = self.title("Invalid create")
+        requests = [
+            ("GET", "/tasks?status=cancelled", {}),
+            ("GET", "/tasks/not-a-number", {}),
+            ("POST", "/tasks", {"json": {"title": " \t\n "}}),
+            ("POST", "/tasks", {"json": {"title": 123}}),
+            ("POST", "/tasks", {"json": {"title": title + "\x00"}}),
+            ("POST", "/tasks", {"json": {"title": title, "id": 99}}),
+            ("PATCH", f"/tasks/{tasks[0]['id']}", {"json": {"status": "cancelled"}}),
+        ]
+        for method, path, kwargs in requests:
+            with self.subTest(method=method, path=path, kwargs=kwargs):
+                self.assertEqual(self.client.request(method, path, **kwargs).status_code, 422)
+        self.assertEqual(self.client.get("/tasks").json(), tasks)
+
+    def test_missing_record(self):
+        for response in (
+            self.client.get("/tasks/-1"),
+            self.client.patch("/tasks/-1", json={"status": "done"}),
+        ):
+            self.assertEqual(response.status_code, 404)
+            self.assertEqual(response.json(), {"detail": "Task not found"})
+
+    def test_filtered_read_keeps_selected_values_during_update(self):
+        pending = self.seed()[0]
+        selected, resume = Event(), Event()
+        list_tasks = task_repository.list_tasks
+
+        def pause_after_selection(session, status):
+            tasks = list_tasks(session, status)
+            selected.set()
+            if not resume.wait(timeout=5):
+                raise AssertionError("Update did not finish")
+            return tasks
 
         with (
-            patch("api._tasks", CoordinatedTasks(self.tasks)),
-            patch("api._task_store_lock") as observed_lock,
+            patch("task_repository.list_tasks", side_effect=pause_after_selection),
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            read = executor.submit(self.client.get, "/tasks?status=pending")
+            try:
+                self.assertTrue(selected.wait(timeout=5))
+                response = self.client.patch(f"/tasks/{pending['id']}", json={"status": "done"})
+                self.assertEqual(response.status_code, 200)
+            finally:
+                resume.set()
+            self.assertEqual(read.result(timeout=5).json(), [pending])
+        self.assertEqual(self.client.get("/tasks?status=pending").json(), [])
+
+    def test_concurrent_creates_have_unique_ids(self):
+        titles = [self.title("Pack pencils"), self.title("Count folders")]
+        both_writing = Barrier(2, timeout=5)
+        create = task_repository.create_task
+
+        def concurrent_create(session, title):
+            both_writing.wait()
+            return create(session, title)
+
+        def post(title):
+            return self.client.post("/tasks", json={"title": title})
+
+        with (
+            patch("task_repository.create_task", side_effect=concurrent_create),
             ThreadPoolExecutor(max_workers=2) as executor,
         ):
-            observed_lock.__enter__.side_effect = observe_lock_entry
-            observed_lock.__exit__.side_effect = lambda *_: store_lock.release()
+            responses = list(executor.map(post, titles))
+        self.assertEqual([response.status_code for response in responses], [201, 201])
+        tasks = [response.json() for response in responses]
+        self.assertNotEqual(tasks[0]["id"], tasks[1]["id"])
+        for task, title in zip(tasks, titles):
+            self.assertEqual(task["title"], title)
+            self.assertEqual(self.client.get(f"/tasks/{task['id']}").json(), task)
 
-            def post_task(title):
-                with TestClient(app) as client:
-                    return client.post("/tasks", json={"title": title})
+    def test_failed_write_rolls_back_after_real_insert(self):
+        title = self.title("Roll back this insert")
+        invalid_title = self.title("Constraint violation")
+        app = self.new_app()
+        client = self.enter_client(app, raise_server_exceptions=False)
+        sessions = app.state.session_factory
+        flushed = []
 
-            first = executor.submit(post_task, first_title)
-            self.assertTrue(
-                first_allocated.wait(timeout=5), "First create did not allocate an ID"
-            )
-            second = executor.submit(post_task, second_title)
-            first_response = first.result(timeout=5)
-            second_response = second.result(timeout=5)
+        @event.listens_for(sessions, "before_commit")
+        def force_database_failure(session):
+            task = next(iter(session.new))
+            session.flush()
+            flushed.append(task.id)
+            session.add(Task(title=invalid_title, status="cancelled"))
 
-            self.assertEqual(first_response.status_code, 201)
-            self.assertEqual(second_response.status_code, 201)
-            first_task = first_response.json()
-            second_task = second_response.json()
-            self.assertNotEqual(first_task["id"], second_task["id"])
+        response = client.post("/tasks", json={"title": title})
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(len(flushed), 1)
+        self.assertEqual(self.client.get(f"/tasks/{flushed[0]}").status_code, 404)
+        self.assertEqual(self.client.get("/tasks").json(), [])
 
-            for task, title in ((first_task, first_title), (second_task, second_title)):
-                self.assertEqual(task["title"], title)
-                self.assertEqual(self.client.get(f"/tasks/{task['id']}").json(), task)
+    def test_committed_task_survives_app_and_engine_restart(self):
+        title = self.title("Remember this task")
+        with TestClient(self.new_app()) as first:
+            response = first.post("/tasks", json={"title": title})
+            self.assertEqual(response.status_code, 201)
+            task = response.json()
+        with TestClient(self.new_app()) as restarted:
+            self.assertEqual(restarted.get(f"/tasks/{task['id']}").json(), task)
 
-            updated = self.client.patch(
-                f"/tasks/{second_task['id']}", json={"status": "done"}
-            )
-            self.assertEqual(updated.status_code, 200)
-            self.assertEqual(updated.json(), {**second_task, "status": "done"})
-            self.assertEqual(
-                self.client.get(f"/tasks/{first_task['id']}").json(), first_task
-            )
+    def test_requests_open_and_close_independent_sessions(self):
+        opened, closed = [], []
 
-    def test_create_rejects_blank_title(self):
-        response = self.client.post("/tasks", json={"title": "   "})
+        class TrackedSession(Session):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                opened.append(self)
 
-        self.assertEqual(response.status_code, 422)
+            def close(self):
+                super().close()
+                closed.append(self)
 
-    def test_create_rejects_non_string_title(self):
-        response = self.client.post("/tasks", json={"title": 123})
-
-        self.assertEqual(response.status_code, 422)
-
-    def test_update_task_status(self):
-        response = self.client.patch(
-            "/tasks/1",
-            json={"status": "in_progress"},
-        )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["status"], "in_progress")
-        self.assertEqual(
-            self.client.get("/tasks/1").json()["status"],
-            "in_progress",
-        )
-        pending = self.client.get("/tasks", params={"status": "pending"})
-        in_progress = self.client.get("/tasks", params={"status": "in_progress"})
-        self.assertEqual(pending.json(), [])
-        self.assertEqual(in_progress.json(), [response.json(), SAMPLE_TASKS[1]])
-        self.assertEqual(
-            self.client.get("/summary").json(),
-            {"pending": 0, "in_progress": 2, "done": 1},
-        )
-
-    def test_update_rejects_invalid_status(self):
-        response = self.client.patch(
-            "/tasks/1",
-            json={"status": "cancelled"},
-        )
-
-        self.assertEqual(response.status_code, 422)
-
-    def test_update_missing_task_returns_404(self):
-        response = self.client.patch(
-            "/tasks/999",
-            json={"status": "done"},
-        )
-
-        self.assertEqual(response.status_code, 404)
-        self.assertEqual(response.json(), {"detail": "Task not found"})
-
-    def test_create_rejects_client_supplied_id(self):
-        response = self.client.post(
-            "/tasks",
-            json={"id": 99, "title": "Prepare quotation"},
-        )
-
-        self.assertEqual(response.status_code, 422)
+        bind = self.app.state.session_factory.kw["bind"]
+        self.app.state.session_factory = sessionmaker(bind=bind, class_=TrackedSession)
+        self.assertEqual(self.client.get("/tasks").status_code, 200)
+        self.assertEqual(self.client.get("/tasks/-1").status_code, 404)
+        self.assertEqual(len(opened), 2)
+        self.assertIsNot(opened[0], opened[1])
+        self.assertEqual(closed, opened)
+        self.assertTrue(all(not session.in_transaction() for session in closed))
 
 
 if __name__ == "__main__":
+    if TEST_TARGET.variable not in os.environ:
+        raise SystemExit(f"{TEST_TARGET.variable} must be set")
     unittest.main()
