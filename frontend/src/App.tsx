@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
+import type { FormEvent } from 'react'
 
-import { getSummary, getTasks } from './api'
+import { createTask, getSummary, getTasks, updateTaskStatus } from './api'
 import type { StatusFilter, Summary, Task, TaskStatus } from './types'
 
 const statusLabels: Record<TaskStatus, string> = {
@@ -10,13 +11,13 @@ const statusLabels: Record<TaskStatus, string> = {
 }
 
 type DashboardData = {
+  filter: StatusFilter
   tasks: Task[]
   summary: Summary
 }
 
 type DashboardState =
-  | { kind: 'loading' }
-  | { kind: 'error'; message: string }
+  | { kind: 'loading' | 'error'; data: DashboardData | null }
   | { kind: 'success'; data: DashboardData }
 
 function SummaryTotals({ summary }: { summary: Summary }) {
@@ -62,7 +63,61 @@ function StatusSelector({
   )
 }
 
-function TaskList({ tasks }: { tasks: Task[] }) {
+function CreateTaskForm({
+  busy,
+  onCreate,
+}: {
+  busy: boolean
+  onCreate: (title: string) => Promise<boolean>
+}) {
+  const [title, setTitle] = useState('')
+  const [validationError, setValidationError] = useState('')
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+
+    const cleaned = title.trim()
+    if (!cleaned) {
+      setValidationError('Enter a task title.')
+      return
+    }
+
+    setValidationError('')
+    const created = await onCreate(cleaned)
+    if (created) {
+      setTitle('')
+    }
+  }
+
+  return (
+    <section aria-labelledby="create-heading">
+      <h2 id="create-heading">Create a task</h2>
+      <form onSubmit={handleSubmit}>
+        <label htmlFor="task-title">Task title</label>
+        <input
+          id="task-title"
+          value={title}
+          onChange={(event) => setTitle(event.target.value)}
+          disabled={busy}
+        />
+        <button type="submit" disabled={busy}>
+          {busy ? 'Saving…' : 'Create task'}
+        </button>
+      </form>
+      {validationError && <p role="alert">{validationError}</p>}
+    </section>
+  )
+}
+
+function TaskList({
+  tasks,
+  busy,
+  onStatusChange,
+}: {
+  tasks: Task[]
+  busy: boolean
+  onStatusChange: (taskId: number, status: TaskStatus) => void
+}) {
   if (tasks.length === 0) {
     return <p>No tasks match this filter.</p>
   }
@@ -72,7 +127,22 @@ function TaskList({ tasks }: { tasks: Task[] }) {
       {tasks.map((task) => (
         <li key={task.id}>
           <span>{task.title}</span>
-          <span className="status">{statusLabels[task.status]}</span>
+          <label>
+            Status for {task.title}{' '}
+            <select
+              value={task.status}
+              disabled={busy}
+              onChange={(event) =>
+                onStatusChange(task.id, event.target.value as TaskStatus)
+              }
+            >
+              {(Object.keys(statusLabels) as TaskStatus[]).map((status) => (
+                <option key={status} value={status}>
+                  {statusLabels[status]}
+                </option>
+              ))}
+            </select>
+          </label>
         </li>
       ))}
     </ul>
@@ -83,14 +153,17 @@ function App() {
   const [filter, setFilter] = useState<StatusFilter>('all')
   const [dashboard, setDashboard] = useState<DashboardState>({
     kind: 'loading',
+    data: null,
   })
+  const [refresh, setRefresh] = useState(0)
+  const [busy, setBusy] = useState(false)
+  const [actionError, setActionError] = useState('')
+  const [createdTitle, setCreatedTitle] = useState<string | null>(null)
 
   useEffect(() => {
     const controller = new AbortController()
 
     async function loadDashboard() {
-      setDashboard({ kind: 'loading' })
-
       try {
         const [tasks, summary] = await Promise.all([
           getTasks(filter, controller.signal),
@@ -98,22 +171,66 @@ function App() {
         ])
 
         if (!controller.signal.aborted) {
-          setDashboard({ kind: 'success', data: { tasks, summary } })
+          setDashboard({ kind: 'success', data: { filter, tasks, summary } })
         }
       } catch {
         if (!controller.signal.aborted) {
-          setDashboard({
-            kind: 'error',
-            message: 'Could not load the dashboard. Check that the API is running.',
-          })
+          setDashboard((current) => ({ kind: 'error', data: current.data }))
         }
       }
     }
 
     void loadDashboard()
-
     return () => controller.abort()
-  }, [filter])
+  }, [filter, refresh])
+
+  function markDashboardLoading() {
+    setDashboard((current) => ({ kind: 'loading', data: current.data }))
+  }
+
+  function changeFilter(nextFilter: StatusFilter) {
+    if (nextFilter === filter) return
+
+    markDashboardLoading()
+    setFilter(nextFilter)
+  }
+
+  function refreshDashboard() {
+    markDashboardLoading()
+    setRefresh((current) => current + 1)
+  }
+
+  async function handleCreate(title: string): Promise<boolean> {
+    setBusy(true)
+    setActionError('')
+    setCreatedTitle(null)
+
+    try {
+      const task = await createTask(title)
+      setCreatedTitle(task.title)
+      refreshDashboard()
+      return true
+    } catch {
+      setActionError('Could not create the task. Please try again.')
+      return false
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleStatusChange(taskId: number, status: TaskStatus) {
+    setBusy(true)
+    setActionError('')
+
+    try {
+      await updateTaskStatus(taskId, status)
+      refreshDashboard()
+    } catch {
+      setActionError('Could not update the task. Please try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   return (
     <main>
@@ -123,20 +240,56 @@ function App() {
         <p>Keep an eye on current work.</p>
       </header>
 
-      <StatusSelector value={filter} onChange={setFilter} />
+      <CreateTaskForm busy={busy} onCreate={handleCreate} />
+      {createdTitle !== null && <p role="status">Created “{createdTitle}”.</p>}
+      {actionError && <p role="alert">{actionError}</p>}
 
-      {dashboard.kind === 'loading' && <p role="status">Loading tasks…</p>}
+      <StatusSelector value={filter} onChange={changeFilter} />
 
-      {dashboard.kind === 'error' && (
-        <p role="alert">{dashboard.message}</p>
+      {dashboard.kind === 'loading' && (
+        <p role="status">
+          {dashboard.data ? 'Refreshing dashboard…' : 'Loading tasks…'}
+        </p>
       )}
 
-      {dashboard.kind === 'success' && (
+      {dashboard.kind === 'error' && (
+        <div>
+          <p role="alert">
+            {dashboard.data
+              ? 'Could not refresh the dashboard. The tasks and totals shown may be out of date.'
+              : 'Could not load the dashboard. Check that the API is running.'}
+          </p>
+          <p>
+            {createdTitle !== null
+              ? 'Retry reloads the dashboard without creating the task again.'
+              : 'Retry reloads the dashboard.'}
+          </p>
+          <button type="button" onClick={refreshDashboard}>
+            Retry
+          </button>
+        </div>
+      )}
+
+      {dashboard.data && (
         <>
           <SummaryTotals summary={dashboard.data.summary} />
           <section aria-labelledby="tasks-heading">
             <h2 id="tasks-heading">Tasks</h2>
-            <TaskList tasks={dashboard.data.tasks} />
+            {dashboard.data.filter !== filter && (
+              <p>
+                Showing the last loaded filter:{' '}
+                {dashboard.data.filter === 'all'
+                  ? 'All statuses'
+                  : statusLabels[dashboard.data.filter]}.
+              </p>
+            )}
+            <TaskList
+              tasks={dashboard.data.tasks}
+              busy={busy || dashboard.kind !== 'success'}
+              onStatusChange={(taskId, status) => {
+                void handleStatusChange(taskId, status)
+              }}
+            />
           </section>
         </>
       )}

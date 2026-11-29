@@ -21,3 +21,32 @@ export function getTasks(
 export function getSummary(signal: AbortSignal): Promise<Summary> {
   return getJson<Summary>('/api/summary', signal)
 }
+
+async function sendJson<T>(
+  path: string,
+  method: 'POST' | 'PATCH',
+  body: object,
+): Promise<T> {
+  const response = await fetch(path, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+
+  if (!response.ok) {
+    throw new Error(`Request failed with status ${response.status}`)
+  }
+
+  return (await response.json()) as T
+}
+
+export function createTask(title: string): Promise<Task> {
+  return sendJson<Task>('/api/tasks', 'POST', { title })
+}
+
+export function updateTaskStatus(
+  taskId: number,
+  status: Task['status'],
+): Promise<Task> {
+  return sendJson<Task>(`/api/tasks/${taskId}`, 'PATCH', { status })
+}
