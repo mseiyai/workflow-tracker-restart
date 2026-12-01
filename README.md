@@ -90,3 +90,45 @@ containers and network while keeping the data, use `docker compose down`
 without `--volumes`. Avoid volume removal or pruning. PostgreSQL applies
 the initial username and password when it initializes an empty volume.
 Editing `.env` later does not change credentials stored in the database.
+
+## Lesson 10 pull-request checks
+
+The repository includes `.github/workflows/ci.yml`. It runs for pull requests
+whose base branch is `main` and checks out the pull request's current head
+commit. It requests only read access to repository contents and neither uses
+production secrets nor publishes the Docker image.
+
+Use a new GitHub repository named `workflow-tracker-restart`; do not rename,
+replace, or reuse `mseiyai/workflow-tracker`. Creating that repository,
+configuring this checkout's remote, pushing the feature branch, and opening a
+pull request are deliberate external steps and are not performed by the local
+setup.
+
+After the first pull request run, protect `main` in the restart repository and
+require these four status checks:
+
+- `Backend unit tests`
+- `PostgreSQL integration`
+- `Frontend checks`
+- `API image build`
+
+The integration job creates a fresh PostgreSQL 16 service container for that
+job. Its fixed credentials are synthetic and useful only on the runner. A
+separate fail-closed guard verifies GitHub Actions mode, the database name,
+role, port, server version, and TCP loopback connection before migrations or
+tests can use it. The job applies the reviewed revisions, checks that Alembic
+reached every migration head, and then invokes `test_api.py` directly. That
+direct invocation exits with an error instead of silently skipping when its CI
+target is unavailable.
+
+Before merging, open the pull request's **Checks** tab after the latest push.
+Confirm all four required checks passed and that each run shows the same head
+commit SHA as the newest commit displayed on the pull request. An older green
+run does not review a newer commit. Merge only after the reviewer explicitly
+chooses to merge; this project does not enable an automatic merge step.
+
+GitHub-hosted runner use is free for public repositories on standard runners.
+Private repositories consume the account's included Actions minutes and then
+may incur charges or stop running, depending on the account's spending limit.
+The PostgreSQL service and Docker build run inside those same billed runner
+minutes; they do not require a separately hosted database.

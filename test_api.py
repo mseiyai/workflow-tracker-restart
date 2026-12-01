@@ -13,8 +13,18 @@ from sqlalchemy.orm import Session, sessionmaker
 
 import task_repository
 from api import create_app
-from lesson8_target import TEST_TARGET, create_verified_engine
 from models import Task
+
+
+if os.environ.get("WORKFLOW_TRACKER_TEST_TARGET", "lesson8") == "ci":
+    from ci_target import CI_TARGET as TEST_TARGET
+    from ci_target import create_ci_engine as create_test_engine
+else:
+    from lesson8_target import TEST_TARGET
+    from lesson8_target import create_verified_engine
+
+    def create_test_engine():
+        return create_verified_engine(TEST_TARGET)
 
 
 class TaskApiTests(unittest.TestCase):
@@ -22,7 +32,7 @@ class TaskApiTests(unittest.TestCase):
     def setUpClass(cls):
         if TEST_TARGET.variable not in os.environ:
             raise unittest.SkipTest(f"Set {TEST_TARGET.variable} to run PostgreSQL tests")
-        cls.engine = create_verified_engine(TEST_TARGET)
+        cls.engine = create_test_engine()
         cls.addClassCleanup(cls.engine.dispose)
         with cls.engine.connect() as connection:
             if connection.scalar(select(Task.id).limit(1)) is not None:
@@ -37,7 +47,7 @@ class TaskApiTests(unittest.TestCase):
 
     def new_app(self):
         # Each app gets an independent engine with the same test-only checks.
-        return create_app(lambda: create_verified_engine(TEST_TARGET))
+        return create_app(create_test_engine)
 
     def enter_client(self, app, **kwargs):
         client = TestClient(app, **kwargs).__enter__()
