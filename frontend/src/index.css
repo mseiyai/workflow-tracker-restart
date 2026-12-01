@@ -1,0 +1,89 @@
+:root {
+  font-family: system-ui, sans-serif;
+  color: #1f2933;
+  background: #f4f6f5;
+  line-height: 1.5;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+main {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 2rem 1rem;
+}
+
+header,
+section,
+.filter {
+  background: white;
+  border: 1px solid #dce4e0;
+  border-radius: 0.75rem;
+  margin-bottom: 1rem;
+  padding: 1.25rem;
+}
+
+h1,
+h2,
+p {
+  margin-top: 0;
+}
+
+.eyebrow {
+  color: #386b59;
+  font-weight: 700;
+}
+
+.filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: center;
+}
+
+select {
+  font: inherit;
+  padding: 0.4rem;
+}
+
+.totals,
+.task-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.totals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.5rem;
+}
+
+.totals li {
+  display: flex;
+  flex-direction: column;
+}
+
+.totals strong {
+  font-size: 1.5rem;
+}
+
+.task-list li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.75rem 0;
+  border-top: 1px solid #e4ebe7;
+}
+
+.status {
+  color: #386b59;
+  font-weight: 600;
+}
