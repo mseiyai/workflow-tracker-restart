@@ -243,6 +243,12 @@ class TaskApiTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    ci_mode = os.environ.get("WORKFLOW_TRACKER_TEST_TARGET") == "ci"
+    if os.environ.get("GITHUB_ACTIONS") == "true" and not ci_mode:
+        raise SystemExit("WORKFLOW_TRACKER_TEST_TARGET must be ci in GitHub Actions")
     if TEST_TARGET.variable not in os.environ:
         raise SystemExit(f"{TEST_TARGET.variable} must be set")
-    unittest.main()
+    result = unittest.main(exit=False).result
+    if ci_mode and (result.skipped or result.testsRun == 0):
+        raise SystemExit("CI requires PostgreSQL integration tests to run without skips")
+    raise SystemExit(0 if result.wasSuccessful() else 1)

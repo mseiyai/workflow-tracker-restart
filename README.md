@@ -112,14 +112,18 @@ require these four status checks:
 - `Frontend checks`
 - `API image build`
 
-The integration job creates a fresh PostgreSQL 16 service container for that
-job. Its fixed credentials are synthetic and useful only on the runner. A
+The integration job starts a fresh PostgreSQL 16 container with Docker host
+networking and binds PostgreSQL only to the Linux runner's `127.0.0.1:5432`.
+That lets PostgreSQL see the loopback address itself. A published Docker port
+would make it see the container's bridge address instead. The job checks that
+the port is free before startup and removes the container when the step exits.
+Its fixed credentials are synthetic and useful only on the runner. A
 separate fail-closed guard verifies GitHub Actions mode, the database name,
 role, port, server version, and TCP loopback connection before migrations or
 tests can use it. The job applies the reviewed revisions, checks that Alembic
 reached every migration head, and then invokes `test_api.py` directly. That
-direct invocation exits with an error instead of silently skipping when its CI
-target is unavailable.
+direct invocation fails in CI if the target is unavailable, any integration
+test is skipped, or zero integration tests run.
 
 Before merging, open the pull request's **Checks** tab after the latest push.
 Confirm all four required checks passed and that each run shows the same head
